@@ -72,6 +72,7 @@ from backend.executor.utils import (
     validate_exec,
 )
 from backend.integrations.creds_manager import IntegrationCredentialsManager
+from backend.server.v2.AutoMod.manager import automod_manager
 from backend.util import json
 from backend.util.decorator import (
     async_error_logged,
@@ -744,6 +745,20 @@ class Executor:
                     amount=1,
                 )
 
+            # Input moderation
+            moderation_success, moderation_error = (
+                automod_manager.moderate_graph_execution_inputs(
+                    db_client=db_client,
+                    graph_exec=graph_exec,
+                    event_loop=cls.node_evaluation_loop,
+                    send_update_func=send_execution_update,
+                )
+            )
+            if not moderation_success:
+                execution_status = ExecutionStatus.FAILED
+                error = moderation_error
+                return execution_stats, execution_status, error
+
             # ------------------------------------------------------------
             # Pre‑populate queue ---------------------------------------
             # ------------------------------------------------------------
@@ -881,6 +896,23 @@ class Executor:
                         time.sleep(0.1)
 
             # loop done --------------------------------------------------
+
+            # Output moderation
+            moderation_success, moderation_error = (
+                automod_manager.moderate_graph_execution_outputs(
+                    db_client=db_client,
+                    graph_exec_id=graph_exec.graph_exec_id,
+                    user_id=graph_exec.user_id,
+                    graph_id=graph_exec.graph_id,
+                    event_loop=cls.node_evaluation_loop,
+                    send_update_func=send_execution_update,
+                )
+            )
+            if not moderation_success:
+                execution_status = ExecutionStatus.FAILED
+                error = moderation_error
+                return execution_stats, execution_status, error
+
             # Determine final execution status based on whether there was an error or termination
             if cancel.is_set():
                 execution_status = ExecutionStatus.TERMINATED
@@ -891,18 +923,15 @@ class Executor:
 
             return execution_stats, execution_status, error
 
-        except BaseException as exc:
-            execution_status = ExecutionStatus.FAILED
-            error = (
-                exc
-                if isinstance(exc, Exception)
-                else Exception(f"{exc.__class__.__name__}: {exc}")
+        except CancelledError as exc:
+            execution_status = ExecutionStatus.TERMINATED
+            error = exc
+            log_metadata.exception(
+                f"Cancelled graph execution {graph_exec.graph_exec_id}: {error}"
             )
-
-            known_errors = (InsufficientBalanceError,)
-            if isinstance(error, known_errors):
-                return execution_stats, execution_status, error
-
+        except Exception as exc:
+            execution_status = ExecutionStatus.FAILED
+            error = exc
             log_metadata.exception(
                 f"Failed graph execution {graph_exec.graph_exec_id}: {error}"
             )
